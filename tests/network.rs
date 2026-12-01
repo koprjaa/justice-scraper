@@ -491,3 +491,43 @@ async fn failed_range_keeps_the_previous_output() {
         "ico,vznik_listiny,link,typ\r\n1,2,3,XML\r\n"
     );
 }
+// The live fallback search answers 404 even for registered companies, so only the
+// primary search decides between "not in the registry" and "try again later".
+#[tokio::test]
+async fn unknown_company_is_recorded_even_though_fallback_is_404() {
+    let s = MockServer::start().await;
+    Mock::given(path("/ias/ui/rejstrik-$firma"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("no company here"))
+        .mount(&s)
+        .await;
+    Mock::given(path("/ias/ui/rejstrik-firma"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.csv");
+    std::fs::write(&input, "ico\n99999991\n").unwrap();
+    justice_scraper::jobs::batch_from(&input, &output, &s.uri())
+        .await
+        .unwrap();
+    let out = std::fs::read_to_string(&output).unwrap();
+    assert!(out.contains("99999991,,,,,,,no_records"), "{out}");
+}
+#[tokio::test]
+async fn primary_search_failure_is_retried_even_if_fallback_answers() {
+    let s = MockServer::start().await;
+    Mock::given(path("/ias/ui/rejstrik-$firma"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&s)
+        .await;
+    Mock::given(path("/ias/ui/rejstrik-firma"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("no company here"))
+        .mount(&s)
+        .await;
+    let c = JusticeHttpClient::new(&s.uri()).unwrap();
+    assert_eq!(
+        fetch_with_client(&c, "27074358").await["failed"],
+        "step1_failed"
+    );
+}
