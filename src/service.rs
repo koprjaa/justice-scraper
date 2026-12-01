@@ -43,13 +43,12 @@ pub async fn fetch_with_client(client: &JusticeHttpClient, raw: &str) -> Value {
     log("INFO", &format!("justice-scraper ico={ico} status=start"));
     let origin = &client.origin;
     let variants=[("step1_primary",format!("{origin}/ias/ui/rejstrik-$firma?ico={ico}&jenPlatne=PLATNE&polozek=50&typHledani=STARTS_WITH")),("step1_fallback",format!("{origin}/ias/ui/rejstrik-firma?ico={ico}"))];
-    let mut html = None;
     let mut id = None;
     // Only the primary search can prove "not found": the fallback URL answers 404 even for
     // registered companies (checked live 1. 12. 2026), so its failure says nothing.
     let mut primary_failed = false;
     for (step, url) in variants {
-        html = client.text(&url, &ico, step, None).await;
+        let html = client.text(&url, &ico, step, None).await;
         if step == "step1_primary" {
             primary_failed = html.is_none();
         }
