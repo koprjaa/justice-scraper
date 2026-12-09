@@ -24,7 +24,11 @@ pub async fn fetch_justice_financials(ico: &str) -> Result<Value, crate::Error> 
 }
 pub async fn fetch_justice_financials_from(origin: &str, ico: &str) -> Result<Value, crate::Error> {
     let client = JusticeHttpClient::new(origin)?;
-    Ok(fetch_with_client(&client, ico).await)
+    let value = fetch_with_client(&client, ico).await;
+    if client.blocked() {
+        return Err(crate::http::Blocked(format!("{origin} (ICO {ico})")).into());
+    }
+    Ok(value)
 }
 /// Marks a result that came from a failed request, so a batch can retry it
 /// instead of recording "no_records" for good.

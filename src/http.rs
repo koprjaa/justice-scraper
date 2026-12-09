@@ -5,7 +5,10 @@
 // License: AGPL-3.0-or-later
 use std::{
     io::Write,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -44,6 +47,54 @@ pub fn log(level: &str, msg: &str) {
         eprintln!("{now} {level} justice_fetcher | {msg}");
     }
 }
+/// or.justice.cz answers a blocked IP with `302 Location: http://www.justice.cz/noaccess_a.html`
+/// (BigIP, seen live 9. 12. 2026). That chain ends on an ordinary ministry page, so the
+/// redirect itself has to be caught.
+#[derive(Debug)]
+pub struct Blocked(pub String);
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "or.justice.cz blocked this IP (redirect to its noaccess page from {}). Run stopped; wait before the next run and slow down.", self.0)
+    }
+}
+impl std::error::Error for Blocked {}
+pub fn is_noaccess(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("noaccess")
+}
+/// Follows redirects like the default policy but stops at the block page.
+pub fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| {
+        if is_noaccess(a.url().as_str()) {
+            a.stop()
+        } else if a.previous().len() >= 10 {
+            a.error("too many redirects")
+        } else {
+            a.follow()
+        }
+    })
+}
+pub fn is_blocked(r: &reqwest::Response) -> bool {
+    is_noaccess(r.url().as_str())
+        || r.headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_noaccess)
+}
+/// Spaced GET that turns the block page into a `Blocked` error.
+pub async fn paced_get(
+    limiter: &RateLimiter,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, crate::Error> {
+    limiter.wait_turn().await;
+    let r = request.send().await?;
+    if is_blocked(&r) {
+        return Err(Blocked(r.url().to_string()).into());
+    }
+    Ok(r)
+}
+pub fn is_block(e: &crate::Error) -> bool {
+    e.is::<Blocked>()
+}
 pub struct RateLimiter {
     last: AsyncMutex<Option<Instant>>,
     interval: Duration,
@@ -69,6 +120,7 @@ pub struct JusticeHttpClient {
     pub session: reqwest::Client,
     pub origin: String,
     limiter: RateLimiter,
+    blocked: AtomicBool,
 }
 impl JusticeHttpClient {
     pub fn new(origin: &str) -> Result<Self, crate::Error> {
@@ -76,6 +128,7 @@ impl JusticeHttpClient {
             session: reqwest::Client::builder()
                 .no_proxy()
                 .cookie_store(true)
+                .redirect(redirect_policy())
                 .timeout(Duration::from_secs(8))
                 .default_headers({
                     let mut h = reqwest::header::HeaderMap::new();
@@ -87,7 +140,12 @@ impl JusticeHttpClient {
                 .build()?,
             origin: origin.trim_end_matches('/').into(),
             limiter: RateLimiter::new(0.05),
+            blocked: AtomicBool::new(false),
         })
+    }
+    /// True once any request hit the block page; later requests are not sent.
+    pub fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed)
     }
     pub async fn fetch(
         &self,
@@ -104,6 +162,9 @@ impl JusticeHttpClient {
         let agent = USER_AGENTS[rand::random_range(0..USER_AGENTS.len())];
         let default_ref = format!("{}/ias/ui/", self.origin);
         for attempt in 0..=retries {
+            if self.blocked() {
+                return None;
+            }
             if !attachment {
                 self.limiter.wait_turn().await;
             }
@@ -116,6 +177,14 @@ impl JusticeHttpClient {
                 .send()
                 .await;
             let error = match result {
+                Ok(r) if is_blocked(&r) => {
+                    self.blocked.store(true, Ordering::Relaxed);
+                    log(
+                        "ERROR",
+                        &format!("justice-scraper ico={ico} status=blocked step={step} url={url}"),
+                    );
+                    return None;
+                }
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {

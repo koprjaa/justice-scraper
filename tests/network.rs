@@ -5,7 +5,7 @@
 // License: AGPL-3.0-or-later
 use justice_scraper::{html::*, http::JusticeHttpClient, service::fetch_with_client};
 use wiremock::{
-    matchers::{header, method, path, query_param},
+    matchers::{any, header, method, path, query_param},
     Mock, MockServer, ResponseTemplate,
 };
 const LIST: &str = include_str!("fixtures/listing.html");
@@ -144,7 +144,7 @@ async fn range_smoke_and_csv_bytes() {
         .await;
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("document_links.csv");
-    let count = justice_scraper::jobs::scrape_range(1, 10, &out, &s.uri())
+    let count = justice_scraper::jobs::scrape_range(1, 10, &out, &s.uri(), &fast())
         .await
         .unwrap();
     assert_eq!(count, 10);
@@ -237,14 +237,14 @@ async fn downloader_session_flow_and_existing_files() {
         .expect(1)
         .mount(&s)
         .await;
-    justice_scraper::jobs::download(&input, &texts, &s.uri())
+    justice_scraper::jobs::download(&input, &texts, &s.uri(), &fast())
         .await
         .unwrap();
     let out = texts.join("123_2023_42.txt");
     assert!(std::fs::read_to_string(&out)
         .unwrap()
         .contains("Revenue 15000000"));
-    justice_scraper::jobs::download(&input, &texts, &s.uri())
+    justice_scraper::jobs::download(&input, &texts, &s.uri(), &fast())
         .await
         .unwrap();
 }
@@ -283,7 +283,7 @@ async fn unsafe_download_names_are_rejected_before_http() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.csv");
     std::fs::write(&input,"ico,subjektId,dokumentId,year\n../../escape,7,42,2023\n123,7,../42,2023\n123,7,42,../2023\n").unwrap();
-    justice_scraper::jobs::download(&input, &dir.path().join("texts"), &s.uri())
+    justice_scraper::jobs::download(&input, &dir.path().join("texts"), &s.uri(), &fast())
         .await
         .unwrap();
     assert!(s.received_requests().await.unwrap().is_empty());
@@ -482,7 +482,7 @@ async fn failed_range_keeps_the_previous_output() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("document_links.csv");
     std::fs::write(&out, "ico,vznik_listiny,link,typ\r\n1,2,3,XML\r\n").unwrap();
-    let err = justice_scraper::jobs::scrape_range(1, 1, &out, &s.uri())
+    let err = justice_scraper::jobs::scrape_range(1, 1, &out, &s.uri(), &fast())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("kept the existing"));
@@ -530,4 +530,114 @@ async fn primary_search_failure_is_retried_even_if_fallback_answers() {
         fetch_with_client(&c, "27074358").await["failed"],
         "step1_failed"
     );
+}
+fn fast() -> justice_scraper::jobs::Pace {
+    justice_scraper::jobs::Pace {
+        workers: 10,
+        delay: std::time::Duration::ZERO,
+    }
+}
+fn one_by_one(ms: u64) -> justice_scraper::jobs::Pace {
+    justice_scraper::jobs::Pace {
+        workers: 1,
+        delay: std::time::Duration::from_millis(ms),
+    }
+}
+/// What or.justice.cz sent a blocked IP on 9. 12. 2026 (BigIP, empty body).
+fn block_page() -> ResponseTemplate {
+    ResponseTemplate::new(302)
+        .insert_header("Location", "http://www.justice.cz/noaccess_a.html")
+        .insert_header("Server", "BigIP")
+}
+#[test]
+fn default_pace_is_one_request_per_second() {
+    let pace = justice_scraper::jobs::Pace::default();
+    assert_eq!(pace.workers, 1);
+    assert_eq!(pace.delay, std::time::Duration::from_secs(1));
+}
+#[tokio::test]
+async fn download_stops_the_whole_run_when_blocked() {
+    let s = MockServer::start().await;
+    Mock::given(path("/ias/ui/vypis-sl-firma"))
+        .respond_with(block_page())
+        .expect(1)
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.csv");
+    let texts = dir.path().join("texts");
+    std::fs::write(
+        &input,
+        "ico,subjektId,dokumentId,year\n1,7,42,2023\n2,8,43,2023\n",
+    )
+    .unwrap();
+    let err = justice_scraper::jobs::download(&input, &texts, &s.uri(), &one_by_one(0))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("blocked"), "{err}");
+    assert_eq!(std::fs::read_dir(&texts).unwrap().count(), 0);
+}
+#[tokio::test]
+async fn range_stops_and_keeps_the_previous_output_when_blocked() {
+    let s = MockServer::start().await;
+    Mock::given(path("/ias/ui/vypis-sl-firma"))
+        .respond_with(block_page())
+        .expect(1)
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("document_links.csv");
+    std::fs::write(&out, "ico,vznik_listiny,link,typ\r\n1,2,3,XML\r\n").unwrap();
+    let err = justice_scraper::jobs::scrape_range(1, 5, &out, &s.uri(), &one_by_one(0))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("blocked"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "ico,vznik_listiny,link,typ\r\n1,2,3,XML\r\n"
+    );
+    assert!(!dir.path().join("document_links.csv.part").exists());
+}
+#[tokio::test]
+async fn range_requests_are_spaced_by_the_pace() {
+    let s = MockServer::start().await;
+    Mock::given(path("/ias/ui/vypis-sl-firma"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(LIST))
+        .mount(&s)
+        .await;
+    Mock::given(path("/ias/ui/vypis-sl-detail"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DETAIL))
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = std::time::Instant::now();
+    justice_scraper::jobs::scrape_range(
+        1,
+        2,
+        &dir.path().join("o.csv"),
+        &s.uri(),
+        &one_by_one(200),
+    )
+    .await
+    .unwrap();
+    // Four requests, three gaps of 200 ms.
+    assert!(start.elapsed() >= std::time::Duration::from_millis(600));
+}
+#[tokio::test]
+async fn batch_stops_and_records_nothing_when_blocked() {
+    let s = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(block_page())
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.csv");
+    let output = dir.path().join("output.csv");
+    std::fs::write(&input, "ico\n12345678\n87654321\n").unwrap();
+    let err = justice_scraper::jobs::batch_from(&input, &output, &s.uri())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("blocked"), "{err}");
+    let written = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(written.lines().count(), 1, "{written}");
 }

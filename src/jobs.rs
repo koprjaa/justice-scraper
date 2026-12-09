@@ -18,26 +18,68 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
+/// How hard the range scan and the downloader hit or.justice.cz. The default is one
+/// worker and one request per second; 10 workers without a pause got the IP blocked
+/// within 2 seconds (9. 12. 2026).
+#[derive(Clone, Debug)]
+pub struct Pace {
+    pub workers: usize,
+    pub delay: Duration,
+}
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            delay: Duration::from_secs(1),
+        }
+    }
+}
+impl Pace {
+    /// Default pace, overridable with `JUSTICE_WORKERS` and `JUSTICE_DELAY_MS`.
+    pub fn from_env() -> Result<Self, Error> {
+        let mut pace = Self::default();
+        if let Ok(v) = std::env::var("JUSTICE_WORKERS") {
+            pace.workers = v.trim().parse()?;
+            if pace.workers == 0 {
+                return Err("JUSTICE_WORKERS must be at least 1".into());
+            }
+        }
+        if let Ok(v) = std::env::var("JUSTICE_DELAY_MS") {
+            pace.delay = Duration::from_millis(v.trim().parse()?);
+        }
+        Ok(pace)
+    }
+    fn limiter(&self) -> Arc<RateLimiter> {
+        Arc::new(RateLimiter::new(self.delay.as_secs_f64()))
+    }
+}
 pub fn writer<W: std::io::Write>(w: W) -> csv::Writer<W> {
     csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
         .from_writer(w)
 }
-async fn range_fetch(client: &reqwest::Client, url: &str) -> Option<String> {
+async fn range_fetch(
+    client: &reqwest::Client,
+    limiter: &RateLimiter,
+    url: &str,
+) -> Result<Option<String>, Error> {
     for (attempt, delay) in [1, 2, 4].into_iter().enumerate() {
-        match client
-            .get(url)
-            .header("User-Agent", RANGE_AGENT)
-            .header("Accept", ACCEPT)
-            .header("Accept-Language", "cs,en;q=0.8")
-            .header("Referer", format!("{ORIGIN}/ias/ui/"))
-            .send()
-            .await
+        match paced_get(
+            limiter,
+            client
+                .get(url)
+                .header("User-Agent", RANGE_AGENT)
+                .header("Accept", ACCEPT)
+                .header("Accept-Language", "cs,en;q=0.8")
+                .header("Referer", format!("{ORIGIN}/ias/ui/")),
+        )
+        .await
         {
+            Err(e) if is_block(&e) => return Err(e),
             Ok(r) => {
                 if r.status().as_u16() == 200 {
                     if let Ok(s) = r.text().await {
-                        return Some(s);
+                        return Ok(Some(s));
                     }
                 } else {
                     log(
@@ -54,7 +96,9 @@ async fn range_fetch(client: &reqwest::Client, url: &str) -> Option<String> {
                 "WARNING",
                 &format!(
                     "[{url}] {} (attempt {}/3)",
-                    if e.is_timeout() {
+                    if e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                    {
                         "TimeoutError"
                     } else {
                         "ClientError"
@@ -65,39 +109,54 @@ async fn range_fetch(client: &reqwest::Client, url: &str) -> Option<String> {
         }
         tokio::time::sleep(Duration::from_secs(delay)).await;
     }
-    None
+    Ok(None)
 }
 pub async fn scrape_range(
     start: u64,
     end: u64,
     output: &Path,
     origin: &str,
+    pace: &Pace,
 ) -> Result<usize, Error> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .cookie_store(true)
+        .redirect(redirect_policy())
         .timeout(Duration::from_secs(20))
         .build()?;
-    let sem = Arc::new(Semaphore::new(20));
+    let sem = Arc::new(Semaphore::new(pace.workers));
+    let limiter = pace.limiter();
     let mut tasks = JoinSet::new();
     for id in start..=end {
         let client = client.clone();
         let sem = sem.clone();
+        let limiter = limiter.clone();
         let origin = origin.to_owned();
         tasks.spawn(async move {
-            let _permit = sem.acquire_owned().await.ok()?;
-            let main = range_fetch(
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return Ok(None);
+            };
+            let Some(main) = range_fetch(
                 &client,
+                &limiter,
                 &format!("{origin}/ias/ui/vypis-sl-firma?subjektId={id:06}"),
             )
-            .await?;
+            .await?
+            else {
+                return Ok(None);
+            };
             let (ico, detail, date) = parse_main_page(&main);
-            let ico = ico?;
-            let detail = detail?;
+            let (Some(ico), Some(detail)) = (ico, detail) else {
+                return Ok(None);
+            };
             let detail = detail.replacen(ORIGIN, &origin, 1);
-            let html = range_fetch(&client, &detail).await?;
-            let (url, kind) = parse_document_link(&html)?;
-            Some([ico, date.unwrap_or_default(), url, kind])
+            let Some(html) = range_fetch(&client, &limiter, &detail).await? else {
+                return Ok(None);
+            };
+            Ok::<_, Error>(
+                parse_document_link(&html)
+                    .map(|(url, kind)| [ico, date.unwrap_or_default(), url, kind]),
+            )
         });
     }
     // Rows go to a sibling file first, so a failed run cannot destroy the last good output.
@@ -109,12 +168,20 @@ pub async fn scrape_range(
     let mut count = 0;
     while let Some(row) = tasks.join_next().await {
         match row {
-            Ok(Some(row)) => {
+            Ok(Ok(Some(row))) => {
                 csv.write_record(row)?;
                 count += 1;
             }
+            Ok(Err(e)) => {
+                // Blocked: keep the last good output, the partial scan is worthless.
+                tasks.abort_all();
+                drop(csv);
+                fs::remove_file(&partial)?;
+                log("ERROR", &e.to_string());
+                return Err(e);
+            }
             Err(e) => log("ERROR", &format!("Task failed: {e}")),
-            _ => (),
+            Ok(Ok(None)) => (),
         }
     }
     csv.flush()?;
@@ -281,6 +348,11 @@ pub async fn batch_from(input: &Path, output: &Path, origin: &str) -> Result<(),
                 }
                 csv.flush()?;
             }
+            Ok(Err(e)) if is_block(&e) => {
+                tasks.abort_all();
+                log("ERROR", &e.to_string());
+                return Err(e);
+            }
             Ok(Err(e)) => log("ERROR", &format!("Error processing ICO: {e}")),
             Err(e) => log("ERROR", &format!("Error processing ICO: {e}")),
         }
@@ -292,7 +364,7 @@ pub async fn batch_from(input: &Path, output: &Path, origin: &str) -> Result<(),
     }
     Ok(())
 }
-pub async fn download(input: &Path, dir: &Path, origin: &str) -> Result<(), Error> {
+pub async fn download(input: &Path, dir: &Path, origin: &str, pace: &Pace) -> Result<(), Error> {
     fs::create_dir_all(dir)?;
     if !input.exists() {
         println!(
@@ -315,14 +387,17 @@ pub async fn download(input: &Path, dir: &Path, origin: &str) -> Result<(), Erro
         rows,
     )));
     let mut tasks = JoinSet::new();
-    for _ in 0..10 {
+    let limiter = pace.limiter();
+    for _ in 0..pace.workers {
         let queue = queue.clone();
         let dir = dir.to_owned();
         let origin = origin.to_owned();
+        let limiter = limiter.clone();
         tasks.spawn(async move {
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .cookie_store(true)
+                .redirect(redirect_policy())
                 .timeout(Duration::from_secs(30))
                 .user_agent(USER_AGENTS[0])
                 .build()?;
@@ -330,7 +405,10 @@ pub async fn download(input: &Path, dir: &Path, origin: &str) -> Result<(), Erro
                 let Some(row) = queue.lock().await.pop_front() else {
                     break;
                 };
-                if let Err(e) = download_one(&client, &row, &dir, &origin).await {
+                if let Err(e) = download_one(&client, &limiter, &row, &dir, &origin).await {
+                    if is_block(&e) {
+                        return Err(e);
+                    }
                     log(
                         "ERROR",
                         &format!("{}: Exception during download: {e}", &row[0]),
@@ -343,6 +421,11 @@ pub async fn download(input: &Path, dir: &Path, origin: &str) -> Result<(), Erro
     while let Some(res) = tasks.join_next().await {
         match res {
             Ok(Ok(())) => (),
+            Ok(Err(e)) if is_block(&e) => {
+                tasks.abort_all();
+                log("ERROR", &e.to_string());
+                return Err(e);
+            }
             Ok(Err(e)) => log("ERROR", &format!("Exception during download: {e}")),
             Err(e) => log("ERROR", &format!("Exception during download: {e}")),
         }
@@ -351,6 +434,7 @@ pub async fn download(input: &Path, dir: &Path, origin: &str) -> Result<(), Erro
 }
 async fn download_one(
     client: &reqwest::Client,
+    limiter: &RateLimiter,
     row: &csv::StringRecord,
     dir: &Path,
     origin: &str,
@@ -379,11 +463,7 @@ async fn download_one(
         return Ok(());
     }
     let list_url = format!("{origin}/ias/ui/vypis-sl-firma?subjektId={id}");
-    let r = client
-        .get(&list_url)
-        .header("Accept", ACCEPT)
-        .send()
-        .await?;
+    let r = paced_get(limiter, client.get(&list_url).header("Accept", ACCEPT)).await?;
     if r.status().as_u16() != 200 {
         log(
             "ERROR",
@@ -408,12 +488,14 @@ async fn download_one(
         return Ok(());
     };
     let detail_url = join(&list_url, href);
-    let r = client
-        .get(&detail_url)
-        .header("Accept", ACCEPT)
-        .header("Referer", &list_url)
-        .send()
-        .await?;
+    let r = paced_get(
+        limiter,
+        client
+            .get(&detail_url)
+            .header("Accept", ACCEPT)
+            .header("Referer", &list_url),
+    )
+    .await?;
     if r.status().as_u16() != 200 {
         log(
             "ERROR",
@@ -444,12 +526,14 @@ async fn download_one(
         );
         return Ok(());
     };
-    let r = client
-        .get(join(&detail_url, href))
-        .header("Accept", ACCEPT)
-        .header("Referer", &detail_url)
-        .send()
-        .await?;
+    let r = paced_get(
+        limiter,
+        client
+            .get(join(&detail_url, href))
+            .header("Accept", ACCEPT)
+            .header("Referer", &detail_url),
+    )
+    .await?;
     if r.status().as_u16() != 200 {
         log(
             "ERROR",
@@ -475,6 +559,17 @@ async fn download_one(
     let bytes = r.bytes().await?;
     match tokio::task::spawn_blocking(move || extract_pdf_text(&bytes, None)).await? {
         Ok(text) => {
+            if text.trim().is_empty() {
+                // Kept so the next run does not fetch it again, but flagged: a scan without
+                // a text layer, or not the statement at all.
+                log(
+                    "WARNING",
+                    &format!(
+                        "{ico}: SUSPICIOUS empty text (0 B) from PDF, check {}",
+                        path.display()
+                    ),
+                );
+            }
             #[cfg(windows)]
             let text = text.replace('\n', "\r\n");
             // A half-written file would be skipped as "already downloaded" next run.
@@ -503,7 +598,7 @@ impl HtmlDoc {
 pub fn cli_help(name: &str, description: &str) -> bool {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|s| s == "--help" || s == "-h") {
-        println!("{description}\n\nUsage: {name}\n\nOptions:\n  -h, --help  Print help\n\nRun from the directory containing the input CSV files. No configuration or environment variables are required. PDF OCR in the library needs pdftoppm and tesseract (ces+eng) on PATH.");
+        println!("{description}\n\nUsage: {name}\n\nOptions:\n  -h, --help  Print help\n\nRun from the directory containing the input CSV files. No configuration or environment variables are required. PDF OCR in the library needs pdftoppm and tesseract (ces+eng) on PATH.\n\njustice_scraper and download_pdfs send one request per second by default. JUSTICE_WORKERS and JUSTICE_DELAY_MS change that. A redirect to the registry block page stops the run with exit code 1.");
         true
     } else {
         false

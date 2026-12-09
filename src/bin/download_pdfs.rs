@@ -17,6 +17,7 @@ async fn main() {
             std::path::Path::new("financials_links.csv"),
             std::path::Path::new("texts"),
             justice_scraper::html::ORIGIN,
+            &justice_scraper::jobs::Pace::from_env()?,
         )
         .await
     }

@@ -19,6 +19,7 @@ async fn main() {
             1000,
             std::path::Path::new("document_links.csv"),
             justice_scraper::html::ORIGIN,
+            &justice_scraper::jobs::Pace::from_env()?,
         )
         .await?;
         justice_scraper::http::log(
