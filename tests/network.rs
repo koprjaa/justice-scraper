@@ -254,7 +254,9 @@ async fn batch_invalid_identifier_is_offline() {
     let input = dir.path().join("input.csv");
     let output = dir.path().join("output.csv");
     std::fs::write(&input, "ico\ninvalid\n").unwrap();
-    justice_scraper::jobs::batch(&input, &output).await.unwrap();
+    justice_scraper::jobs::batch(&input, &output, &fast())
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(output).unwrap(),b"ico,subjektId,dokumentId,year,documentUrl,sourceType,parserUsed,sourceNotes\r\ninvalid,,,,,,,no_records\r\n");
 }
 #[tokio::test]
@@ -447,7 +449,7 @@ async fn failed_requests_are_not_recorded_as_no_records() {
     let input = dir.path().join("in.csv");
     let output = dir.path().join("out.csv");
     std::fs::write(&input, "ico\n27074358\n").unwrap();
-    let err = justice_scraper::jobs::batch_from(&input, &output, &s.uri())
+    let err = justice_scraper::jobs::batch_from(&input, &output, &s.uri(), &fast())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("1 companies failed"));
@@ -467,7 +469,7 @@ async fn batch_resume_matches_ico_however_it_was_typed() {
     .unwrap();
     let before = std::fs::read(&output).unwrap();
     // Nothing is left to fetch, so no request is made (the origin is unreachable).
-    justice_scraper::jobs::batch_from(&input, &output, "http://127.0.0.1:9")
+    justice_scraper::jobs::batch_from(&input, &output, "http://127.0.0.1:9", &fast())
         .await
         .unwrap();
     assert_eq!(std::fs::read(&output).unwrap(), before);
@@ -508,7 +510,7 @@ async fn unknown_company_is_recorded_even_though_fallback_is_404() {
     let input = dir.path().join("in.csv");
     let output = dir.path().join("out.csv");
     std::fs::write(&input, "ico\n99999991\n").unwrap();
-    justice_scraper::jobs::batch_from(&input, &output, &s.uri())
+    justice_scraper::jobs::batch_from(&input, &output, &s.uri(), &fast())
         .await
         .unwrap();
     let out = std::fs::read_to_string(&output).unwrap();
@@ -628,16 +630,42 @@ async fn batch_stops_and_records_nothing_when_blocked() {
     let s = MockServer::start().await;
     Mock::given(any())
         .respond_with(block_page())
+        .expect(1)
         .mount(&s)
         .await;
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.csv");
     let output = dir.path().join("output.csv");
     std::fs::write(&input, "ico\n12345678\n87654321\n").unwrap();
-    let err = justice_scraper::jobs::batch_from(&input, &output, &s.uri())
+    let err = justice_scraper::jobs::batch_from(&input, &output, &s.uri(), &one_by_one(300))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("blocked"), "{err}");
     let written = std::fs::read_to_string(&output).unwrap();
     assert_eq!(written.lines().count(), 1, "{written}");
+}
+#[tokio::test]
+async fn batch_requests_are_spaced_by_the_pace() {
+    let s = MockServer::start().await;
+    Mock::given(path("/ias/ui/rejstrik-$firma"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("no company here"))
+        .expect(2)
+        .mount(&s)
+        .await;
+    Mock::given(path("/ias/ui/rejstrik-firma"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.csv");
+    std::fs::write(&input, "ico\n99999991\n99999992\n").unwrap();
+    let start = std::time::Instant::now();
+    justice_scraper::jobs::batch_from(&input, &output, &s.uri(), &one_by_one(200))
+        .await
+        .unwrap();
+    // Two companies, two searches each: three gaps of 200 ms across separate sessions.
+    assert!(start.elapsed() >= std::time::Duration::from_millis(600));
+    assert_eq!(std::fs::read_to_string(&output).unwrap().lines().count(), 3);
 }

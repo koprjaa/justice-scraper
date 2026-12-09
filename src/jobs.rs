@@ -7,7 +7,7 @@ use crate::{
     html::*,
     http::*,
     parsers::extract_pdf_text,
-    service::{fetch_justice_financials_from, normalize_ico},
+    service::{fetch_or_stop, normalize_ico},
     Error,
 };
 use std::{
@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
-/// How hard the range scan and the downloader hit or.justice.cz. The default is one
+/// How hard the batch, the range scan and the downloader hit or.justice.cz. The default is one
 /// worker and one request per second; 10 workers without a pause got the IP blocked
 /// within 2 seconds (9. 12. 2026).
 #[derive(Clone, Debug)]
@@ -235,10 +235,15 @@ fn read_rows(path: &Path) -> Result<Vec<csv::StringRecord>, Error> {
 fn ico_key(raw: &str) -> String {
     normalize_ico(raw).unwrap_or_else(|| raw.to_owned())
 }
-pub async fn batch(input: &Path, output: &Path) -> Result<(), Error> {
-    batch_from(input, output, ORIGIN).await
+pub async fn batch(input: &Path, output: &Path, pace: &Pace) -> Result<(), Error> {
+    batch_from(input, output, ORIGIN, pace).await
 }
-pub async fn batch_from(input: &Path, output: &Path, origin: &str) -> Result<(), Error> {
+pub async fn batch_from(
+    input: &Path,
+    output: &Path,
+    origin: &str,
+    pace: &Pace,
+) -> Result<(), Error> {
     let processed: HashSet<String> = if output.exists() {
         read_rows(output)?
             .into_iter()
@@ -280,14 +285,17 @@ pub async fn batch_from(input: &Path, output: &Path, origin: &str) -> Result<(),
         ])?;
         csv.flush()?;
     }
-    let sem = Arc::new(Semaphore::new(10));
+    let sem = Arc::new(Semaphore::new(pace.workers));
+    let limiter = pace.limiter();
     let mut tasks = JoinSet::new();
     for ico in icos {
         let sem = sem.clone();
+        let limiter = limiter.clone();
         let origin = origin.to_owned();
         tasks.spawn(async move {
             let _permit = sem.acquire_owned().await?;
-            fetch_justice_financials_from(&origin, &ico).await
+            // A session per company, as before; the pace is shared.
+            fetch_or_stop(&JusticeHttpClient::with_limiter(&origin, limiter)?, &ico).await
         });
     }
     let mut failed = 0;
@@ -598,7 +606,7 @@ impl HtmlDoc {
 pub fn cli_help(name: &str, description: &str) -> bool {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|s| s == "--help" || s == "-h") {
-        println!("{description}\n\nUsage: {name}\n\nOptions:\n  -h, --help  Print help\n\nRun from the directory containing the input CSV files. No configuration or environment variables are required. PDF OCR in the library needs pdftoppm and tesseract (ces+eng) on PATH.\n\njustice_scraper and download_pdfs send one request per second by default. JUSTICE_WORKERS and JUSTICE_DELAY_MS change that. A redirect to the registry block page stops the run with exit code 1.");
+        println!("{description}\n\nUsage: {name}\n\nOptions:\n  -h, --help  Print help\n\nRun from the directory containing the input CSV files. No configuration or environment variables are required. PDF OCR in the library needs pdftoppm and tesseract (ces+eng) on PATH.\n\nAll three commands send one request per second by default. JUSTICE_WORKERS and JUSTICE_DELAY_MS change that. A redirect to the registry block page stops the run with exit code 1.");
         true
     } else {
         false

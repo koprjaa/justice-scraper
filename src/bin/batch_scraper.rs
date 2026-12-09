@@ -16,6 +16,7 @@ async fn main() {
         justice_scraper::jobs::batch(
             std::path::Path::new("PO_ALL.csv"),
             std::path::Path::new("financials_links.csv"),
+            &justice_scraper::jobs::Pace::from_env()?,
         )
         .await
     }

@@ -119,11 +119,19 @@ impl RateLimiter {
 pub struct JusticeHttpClient {
     pub session: reqwest::Client,
     pub origin: String,
-    limiter: RateLimiter,
+    limiter: std::sync::Arc<RateLimiter>,
     blocked: AtomicBool,
 }
 impl JusticeHttpClient {
     pub fn new(origin: &str) -> Result<Self, crate::Error> {
+        Self::with_limiter(origin, std::sync::Arc::new(RateLimiter::new(0.05)))
+    }
+    /// Client whose requests share `limiter` with other clients, so a batch of companies
+    /// keeps one pace however many sessions it opens.
+    pub fn with_limiter(
+        origin: &str,
+        limiter: std::sync::Arc<RateLimiter>,
+    ) -> Result<Self, crate::Error> {
         Ok(Self {
             session: reqwest::Client::builder()
                 .no_proxy()
@@ -139,7 +147,7 @@ impl JusticeHttpClient {
                 })
                 .build()?,
             origin: origin.trim_end_matches('/').into(),
-            limiter: RateLimiter::new(0.05),
+            limiter,
             blocked: AtomicBool::new(false),
         })
     }
@@ -165,9 +173,8 @@ impl JusticeHttpClient {
             if self.blocked() {
                 return None;
             }
-            if !attachment {
-                self.limiter.wait_turn().await;
-            }
+            // Attachments count too: every request is one more hit on the registry.
+            self.limiter.wait_turn().await;
             let result = self
                 .session
                 .get(url)

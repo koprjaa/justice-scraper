@@ -40,7 +40,7 @@ justice_scraper
 
 Each command accepts `--help` for its purpose and file defaults.
 
-`justice_scraper` and `download_pdfs` send one request per second from one worker. Set `JUSTICE_WORKERS` and `JUSTICE_DELAY_MS` to change that. Faster runs get the IP blocked: the registry then redirects every request to its `noaccess` page. Every command stops on that redirect with exit code 1 and leaves the company or document unrecorded for the next run. `download_pdfs` logs a PDF without text as a warning in `pdf_downloader.log`.
+All three commands send one request per second from one worker. Set `JUSTICE_WORKERS` and `JUSTICE_DELAY_MS` to change that. Faster runs get the IP blocked: the registry then redirects every request to its `noaccess` page. Every command stops on that redirect with exit code 1 and leaves the company or document unrecorded for the next run. `download_pdfs` logs a PDF without text as a warning in `pdf_downloader.log`.
 
 ## License
 

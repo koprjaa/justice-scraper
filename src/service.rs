@@ -23,10 +23,13 @@ pub async fn fetch_justice_financials(ico: &str) -> Result<Value, crate::Error> 
     fetch_justice_financials_from(ORIGIN, ico).await
 }
 pub async fn fetch_justice_financials_from(origin: &str, ico: &str) -> Result<Value, crate::Error> {
-    let client = JusticeHttpClient::new(origin)?;
-    let value = fetch_with_client(&client, ico).await;
+    fetch_or_stop(&JusticeHttpClient::new(origin)?, ico).await
+}
+/// Like `fetch_with_client`, but a blocked IP is an error instead of a failed result.
+pub async fn fetch_or_stop(client: &JusticeHttpClient, ico: &str) -> Result<Value, crate::Error> {
+    let value = fetch_with_client(client, ico).await;
     if client.blocked() {
-        return Err(crate::http::Blocked(format!("{origin} (ICO {ico})")).into());
+        return Err(crate::http::Blocked(format!("{} (ICO {ico})", client.origin)).into());
     }
     Ok(value)
 }
